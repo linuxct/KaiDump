@@ -19,6 +19,7 @@
 #include "ftp.h"
 #include "mtp.h"
 #include "nup.h"
+#include "program_select.h"
 #include "source_io.h"
 #include "status.h"
 #include "tar.h"
@@ -27,7 +28,9 @@
 #include "virtual_file.h"
 #include "virtual_tree.h"
 
-#define KAIDUMP_VERSION "1.1.1"
+#ifndef KAIDUMP_VERSION /* set from APP_VERSION by the Makefile */
+#define KAIDUMP_VERSION "dev"
+#endif
 #define MAX_APPLICATIONS 512
 #define MAX_META_STATUS 64
 #define ROWS_PER_PAGE 10
@@ -179,6 +182,9 @@ typedef struct {
     /* Shown over the details until A is pressed when the update cannot be
        dumped. */
     bool update_popup;
+    /* Programs available on the selected game/base status (Switch 2 Editions). */
+    GameProgramList nup_programs;
+    u8 nup_program_index;
 } AppState;
 
 /* The base cannot be dumped without its update: PartitionNotFound (a stub
@@ -224,6 +230,7 @@ void load_visible_metadata(void);
 const char *storage_name(u8 id);
 void load_grid_icons(void);
 void load_details(void);
+void refresh_nup_programs(void);
 Result load_control_from_content(Application *app);
 void title_from_nacp(Application *app, NacpStruct *nacp);
 
@@ -260,6 +267,11 @@ Result mount_title_romfs(u64 application_id, bool *romfs_device);
 /* The base RomFS without the update (sets g.romfs_base_only when an update
    is installed), so it matches a base ExeFS. */
 Result mount_base_title_romfs(u64 application_id, bool *romfs_device);
+/* Mounts a multi-program base status's RomFS (e.g. a Switch 2 Edition game
+   card's native program1) without pulling in a separately installed update. */
+Result mount_base_program_romfs(u64 application_id,
+                                const NsApplicationContentMetaStatus *status,
+                                bool *romfs_device);
 /* Keeps the more informative of two RomFS open failures (e.g. a missing
    update key over a generic InvalidArgument from a later fallback). */
 Result prefer_romfs_failure(Result kept, Result candidate);
@@ -288,8 +300,9 @@ KnownProblem known_problem_for_result(Result result);
 void explain_known_problem(KnownProblem problem, bool self_matched,
                            char *out, size_t size);
 /* Programs of titles with more than one (Switch 2 Editions). */
-#define PROGRAM_INDEX_AUTO 0xff
 void set_program_index_override(int program_index);
+s32 content_program_indices(const NsApplicationContentMetaStatus *status,
+                            u8 *out, s32 capacity);
 s32 game_program_indices(u8 *out, s32 capacity);
 /* The programs of the "Game" choice and the output folder of each, relative
    to the dump root: game/, or game_switch1/ + game_switch2/ for Switch 2
@@ -298,6 +311,8 @@ s32 game_program_indices(u8 *out, s32 capacity);
 s32 game_program_folders(u8 *programs, char (*folders)[GAME_FOLDER_SIZE],
                          s32 capacity);
 void set_control_id_offset(u8 id_offset);
+void load_status_programs(const NsApplicationContentMetaStatus *status,
+                          GameProgramList *out);
 /* Serialized NUP application meta TLVs (name, icon, ...) for the selected
    title; include_version adds the NACP and display version. */
 /* The control files of extracted and TAR output: control.nacp and, unless

@@ -234,12 +234,9 @@ static bool select_app_meta(const ContentChoice *choice, bool base_only,
 
 static void attach_nup_meta(const NupInput *input, const ContentChoice *choice,
                             bool base_only, NupMount *mount) {
-    /* A NUP carries one game: extra programs are not packed (see
-       build_nup_inputs). Extracted and TAR output get the files of each
-       program's own control instead of meta TLVs. */
-    if (g.output_format == OUTPUT_NUP &&
-        input->program_index != PROGRAM_INDEX_AUTO && input->program_index)
-        return;
+    /* A NUP carries the meta of the program it packs, including a chosen
+       non-zero program (see build_nup_inputs). Extracted and TAR output get
+       the files of each program's own control instead of meta TLVs. */
     AppMeta app = {0};
     if (!select_app_meta(choice, base_only, input->program_index, &app))
         return;
@@ -347,15 +344,45 @@ static Result mount_nup_source(const NupInput *input, NupMount *mount,
             }
         }
         set_program_index_override(-1);
-    } else {
-        if (choice->kind == CONTENT_BASE) {
-            result = mount_nup_exefs_status(
-                status, NULL,
-                g.applications[g.selected].record.application_id, context);
+    } else if (choice->kind == CONTENT_BASE) {
+        set_program_index_override(
+            input->program_index == PROGRAM_INDEX_AUTO
+                ? -1 : input->program_index);
+        const u64 application_id =
+            g.applications[g.selected].record.application_id;
+        result = mount_nup_exefs_status(status, NULL, application_id, context);
+        if (R_SUCCEEDED(result)) {
+            bool romfs_device = false;
+            if (input->program_index != PROGRAM_INDEX_AUTO &&
+                input->program_index > 0) {
+                result = mount_base_program_romfs(
+                    application_id, status, &romfs_device);
+                if (R_SUCCEEDED(result)) {
+                    context->romfs_active = true;
+                    context->romfs_device = romfs_device;
+                    context->romfs_combined_name = true;
+                    snprintf(mount->romfs, sizeof(mount->romfs), "kdrom:/");
+                } else if (result ==
+                           MAKERESULT(Module_Libnx, LibnxError_NotFound)) {
+                    const NsApplicationContentMetaStatus *merged_update = NULL;
+                    result = mount_nup_romfs_status(
+                        status, context, &merged_update);
+                    if (R_SUCCEEDED(result))
+                        snprintf(mount->romfs, sizeof(mount->romfs),
+                                 "kdnrom:/");
+                }
+            } else {
+                const NsApplicationContentMetaStatus *merged_update = NULL;
+                result = mount_nup_romfs_status(
+                    status, context, &merged_update);
+                if (R_SUCCEEDED(result))
+                    snprintf(mount->romfs, sizeof(mount->romfs), "kdnrom:/");
+            }
         }
+        set_program_index_override(-1);
+    } else {
         const NsApplicationContentMetaStatus *merged_update = NULL;
-        if (R_SUCCEEDED(result))
-            result = mount_nup_romfs_status(status, context, &merged_update);
+        result = mount_nup_romfs_status(status, context, &merged_update);
         if (R_SUCCEEDED(result))
             snprintf(mount->romfs, sizeof(mount->romfs), "kdnrom:/");
         if (R_SUCCEEDED(result) && merged_update) {
@@ -452,31 +479,39 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
         memset(input, 0, sizeof(*input));
         input->source_id = (u32)i;
         input->program_index = PROGRAM_INDEX_AUTO;
-        if (choice->kind == CONTENT_GAME) {
-            input->title_id = app->record.application_id;
-            input->version = choice->update_index >= 0
-                ? g.meta[choice->update_index].version : meta->version;
-            input->kind = NUP_KIND_BASE;
-            input->layout = NUP_LAYOUT_GAME;
+        if (choice->kind == CONTENT_GAME || choice->kind == CONTENT_BASE) {
+            const bool is_game = choice->kind == CONTENT_GAME;
+            const NsApplicationContentMetaStatus *program_status =
+                is_game && choice->update_index >= 0
+                    ? &g.meta[choice->update_index] : meta;
+            const u64 default_title_id = is_game
+                ? app->record.application_id : meta->application_id;
+            const u32 version = program_status->version;
+            const u8 base_layout = is_game
+                ? NUP_LAYOUT_GAME : NUP_LAYOUT_BASE;
+            const u8 extra_layout = is_game
+                ? NUP_LAYOUT_GAME_PROGRAM : NUP_LAYOUT_BASE_PROGRAM;
 
-            /* Multi-program titles: one input per program, each in its own
-               folder (game_switch1/ + game_switch2/ for Switch 2 Editions,
-               see game_program_folders). */
-            u8 programs[8] = {0};
-            char folders[8][GAME_FOLDER_SIZE] = {{0}};
-            s32 program_count = game_program_folders(programs, folders, 8);
-            if (program_count > 1) {
+            GameProgramList programs;
+            load_status_programs(program_status, &programs);
+
+            /* Extracted and TAR game output keeps one folder per program
+               (game_switch1/ + game_switch2/ for Switch 2 Editions, see
+               game_program_folders). */
+            if (g.output_format != OUTPUT_NUP && is_game &&
+                programs.count > 1) {
+                u8 folder_programs[8] = {0};
+                char folders[8][GAME_FOLDER_SIZE] = {{0}};
+                s32 program_count =
+                    game_program_folders(folder_programs, folders, 8);
+                input->title_id = default_title_id;
+                input->version = version;
+                input->kind = NUP_KIND_BASE;
+                input->layout = NUP_LAYOUT_GAME;
                 const NupInput game = *input;
                 for (s32 p = 0; p < program_count && count < capacity; ++p) {
-                    if (programs[p] && g.output_format == OUTPUT_NUP) {
-                        /* NUP v1 holds one base package: the Switch 1
-                           version (program 0), which is always complete. */
-                        log_line("nup-input-skip-program index=%u",
-                                 programs[p]);
-                        continue;
-                    }
                     inputs[count] = game;
-                    inputs[count].program_index = programs[p];
+                    inputs[count].program_index = folder_programs[p];
                     inputs[count].layout = NUP_LAYOUT_FOLDER;
                     memcpy(inputs[count].folder, folders[p],
                            sizeof(inputs[count].folder));
@@ -485,11 +520,38 @@ static size_t build_nup_inputs(NupInput *inputs, size_t capacity) {
                 }
                 continue;
             }
-        } else if (choice->kind == CONTENT_BASE) {
-            input->title_id = meta->application_id;
-            input->version = meta->version;
-            input->kind = NUP_KIND_BASE;
-            input->layout = NUP_LAYOUT_BASE;
+
+            /* NUP v1 holds one base package: pack the program the user chose
+               (the Switch 2 native one by default) under its own runtime
+               program ID. Other formats emit one entry per program. */
+            ProgramPlanInput planned[MAX_GAME_PROGRAMS];
+            size_t max_planned = capacity - count;
+            if (max_planned > MAX_GAME_PROGRAMS)
+                max_planned = MAX_GAME_PROGRAMS;
+            u8 chosen_program = PROGRAM_INDEX_AUTO;
+            size_t planned_count = plan_program_inputs(
+                planned, max_planned, (u32)i, default_title_id, version,
+                NUP_KIND_BASE, base_layout, extra_layout,
+                g.output_format == OUTPUT_NUP, &programs,
+                g.nup_program_index, &chosen_program);
+            if (g.output_format == OUTPUT_NUP && programs.count > 1 &&
+                planned_count) {
+                log_line("nup-input-select-program kind=%s index=%u title=%016llX count=%d",
+                         is_game ? "game" : "base", chosen_program,
+                         (unsigned long long)planned[0].title_id,
+                         programs.count);
+            }
+            for (size_t p = 0; p < planned_count && count < capacity; ++p) {
+                NupInput *slot = &inputs[count++];
+                memset(slot, 0, sizeof(*slot));
+                slot->title_id = planned[p].title_id;
+                slot->version = planned[p].version;
+                slot->source_id = planned[p].source_id;
+                slot->kind = planned[p].kind;
+                slot->layout = planned[p].layout;
+                slot->program_index = planned[p].program_index;
+            }
+            continue;
         } else {
             input->title_id = meta->application_id;
             input->version = meta->version;
