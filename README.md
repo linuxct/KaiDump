@@ -1,3 +1,5 @@
+== Note: Vibecoded slop meant to aggregate the changes from kraibse/KaiDump into BlafKing/KaiDump ==
+
 # KaiDump
 
 KaiDump is a title dumper for Switch 2 consoles running kaiHEN. It has a simple
